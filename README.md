@@ -704,8 +704,6 @@ erDiagram
     }
 ```
 
-The full DDL (types, constraints, indexes, thread trigger, `public_posts` view) is in [`schema.sql`](schema.sql). **Note:** `schema.sql` still describes the first version of the model. The tables and columns added in this revision (`user_privacy`, `reposts`, `stories`, `story_views`, `blocks`, `mutes`, `reports`, `notifications`, `notification_settings`, `announcements`, the `visibility_level` and `follow_status` enums, `follows.status`, `posts.visibility` and `stories.visibility`, `posts.deleted_via_ban_id` and `stories.deleted_via_ban_id`, `post_mentions`, `bans` (with a `ban_kind` enum), `users.is_banned` (replacing `is_suspended`), the `posts` moderation fields, `user_settings.hide_typing_indicator`, `user_settings.mention_policy`, `email_confirmations`, `data_exports` (with an `export_status` enum), `saved_collections`, `saved_posts`, `media_uploads`, `post_revisions`, `post_revision_media`, `post_revision_stickers`, `profile_revisions`, `email_confirmations.purpose`, the `media` removal columns, dropping `media.owner_id`, the new `post_media` key, `users.email_confirmed`, `users.disabled_at` and `users.delete_requested_at`) have to be added to it. Its `posts.body_md` becomes `posts.body`.
-
 ### 4.2 Modeling notes
 
 - **Multiple attachments**: a post holds up to `MAX_MEDIA_PER_POST` (default 10) images and videos in any mix, ordered by `post_media.position`. The key is `(post_id, position)`, so the same file may appear twice. Each file is uploaded separately and then attached by ID; the server only accepts media the author has a `media_uploads` row for.
