@@ -49,12 +49,13 @@ flowchart LR
     W --> O[Ollama<br/>vision + embeddings]
 ```
 
-Two Rust binaries in one Cargo workspace:
+Two Rust binaries and a shared library in one Cargo workspace:
 
 - **`web`**: axum HTTP + WebSocket, renders HTML, enforces auth/roles, publishes jobs.
 - **`worker`**: consumes RabbitMQ, calls Ollama / ffmpeg, writes results to Postgres.
+- **`core`**: library used by both: models, database access, visibility rules, config and job types.
 
-Suggested crates: `axum`, `tokio`, `tower-http`, `sqlx` (Postgres, compile-time checked), `askama`, `pulldown-cmark` + `ammonia` (markdown, sanitized), `argon2`, `lapin` (RabbitMQ), `redis`/`deadpool-redis`, `moka`, `reqwest` (Ollama), `image`, `tracing`.
+Suggested crates: `axum`, `tokio`, `tower-http`, `sqlx` (Postgres, compile-time checked), `askama`, `ammonia` (sanitizes rendered post HTML), `argon2`, `lapin` (RabbitMQ), `redis`/`deadpool-redis`, `moka`, `reqwest` (Ollama), `image`, `tracing`.
 
 ---
 
@@ -307,6 +308,13 @@ erDiagram
     POSTS ||--o{ NOTIFICATIONS : "about"
     USERS ||--o{ ANNOUNCEMENTS : writes
 
+    USERS ||--o{ EMAIL_CONFIRMATIONS : "confirms with"
+    USERS ||--o{ DATA_EXPORTS : requests
+    USERS ||--o{ SAVED_COLLECTIONS : owns
+    USERS ||--o{ SAVED_POSTS : saves
+    POSTS ||--o{ SAVED_POSTS : "saved as"
+    SAVED_COLLECTIONS |o--o{ SAVED_POSTS : groups
+
     POSTS ||--o{ POST_MENTIONS : mentions
     USERS ||--o{ POST_MENTIONS : "mentioned in"
     USERS ||--o{ BANS : issues
@@ -342,6 +350,9 @@ erDiagram
         bigint avatar_media_id FK
         user_role role "user | mod | admin"
         bool is_banned "synced from bans"
+        bool email_confirmed
+        timestamptz disabled_at "NULL = not disabled"
+        timestamptz delete_requested_at "starts the grace period"
         int follower_count
         int following_count
         timestamptz created_at
@@ -399,7 +410,7 @@ erDiagram
         bigint parent_id FK "NULL = thread start"
         bigint root_id FK "thread root, set by trigger"
         int depth
-        text body_md
+        text body
         text body_html "sanitized render"
         visibility_level visibility "thread starts only, replies follow the root"
         int like_count
@@ -574,13 +585,42 @@ erDiagram
         bigint id PK
         bigint created_by FK
         text title
-        text body_md
+        text body
         timestamptz created_at
         timestamptz expires_at
     }
     POST_MENTIONS {
         bigint post_id PK, FK
         bigint mentioned_user_id PK, FK
+    }
+    EMAIL_CONFIRMATIONS {
+        bytea token_hash PK "sha256 of the token"
+        bigint user_id FK
+        citext email "address the link was sent to"
+        timestamptz created_at
+        timestamptz used_at
+        timestamptz invalidated_at "set when the email changes"
+    }
+    DATA_EXPORTS {
+        bigint id PK
+        bigint user_id FK
+        export_status status "pending | ready | failed | expired"
+        text file_key
+        timestamptz created_at
+        timestamptz ready_at
+        timestamptz expires_at
+    }
+    SAVED_COLLECTIONS {
+        bigint id PK
+        bigint owner_id FK
+        text name "unique per owner"
+        timestamptz created_at
+    }
+    SAVED_POSTS {
+        bigint user_id PK, FK
+        bigint post_id PK, FK
+        bigint collection_id FK "NULL = default collection *"
+        timestamptz created_at
     }
     BANS {
         bigint id PK
@@ -596,10 +636,13 @@ erDiagram
     }
 ```
 
-The full DDL (types, constraints, indexes, thread trigger, `public_posts` view) is in [`schema.sql`](schema.sql). **Note:** `schema.sql` still describes the first version of the model. The tables and columns added in this revision (`user_privacy`, `reposts`, `stories`, `story_views`, `blocks`, `mutes`, `reports`, `notifications`, `notification_settings`, `announcements`, the `visibility_level` and `follow_status` enums, `follows.status`, `posts.visibility` and `stories.visibility`, `posts.deleted_via_ban_id` and `stories.deleted_via_ban_id`, `post_mentions`, `bans` (with a `ban_kind` enum), `users.is_banned` (replacing `is_suspended`), the `posts` moderation fields, `user_settings.hide_typing_indicator` and `user_settings.mention_policy`) have to be added to it.
+The full DDL (types, constraints, indexes, thread trigger, `public_posts` view) is in [`schema.sql`](schema.sql). **Note:** `schema.sql` still describes the first version of the model. The tables and columns added in this revision (`user_privacy`, `reposts`, `stories`, `story_views`, `blocks`, `mutes`, `reports`, `notifications`, `notification_settings`, `announcements`, the `visibility_level` and `follow_status` enums, `follows.status`, `posts.visibility` and `stories.visibility`, `posts.deleted_via_ban_id` and `stories.deleted_via_ban_id`, `post_mentions`, `bans` (with a `ban_kind` enum), `users.is_banned` (replacing `is_suspended`), the `posts` moderation fields, `user_settings.hide_typing_indicator`, `user_settings.mention_policy`, `email_confirmations`, `data_exports` (with an `export_status` enum), `saved_collections`, `saved_posts`, `users.email_confirmed`, `users.disabled_at` and `users.delete_requested_at`) have to be added to it. Its `posts.body_md` becomes `posts.body`.
 
 ### 4.2 Modeling notes
 
+- **Post text**: plain text with simple inline marks (`*bold*`, `_italic_` and similar), not Markdown. The source is stored in `posts.body` and the sanitized render in `posts.body_html`. Announcements use the same format.
+- **Saved posts**: private to their owner. A `saved_posts` row is unique per user and post, so a saved post sits in one collection. `collection_id IS NULL` means the default collection `*`; deleting a collection moves its posts there (`ON DELETE SET NULL`). Saved posts go through the visibility predicate when listed.
+- **Account state**: queries join on `users` and hide everything from accounts with `disabled_at` or `delete_requested_at` set (§3.8).
 - **Threads**: every post has `parent_id` (NULL for a thread start). `root_id` and `depth` are filled by a trigger, so loading a whole thread is one query: `WHERE root_id = $1 ORDER BY created_at`, then build the tree in Rust. No recursive CTE per request. A `depth <= 50` check stops pathological chains.
 - **Hidden content descriptions**: stored in `media.description`. The template renders it both as the `alt` attribute and as a visually-hidden element next to the media (readable by crawlers, screen readers and inspect-element).
 - **Tags**: stored normalized (`tags` + `post_tags`). The UI turns `#something␣` into a chip with an `[x]` and sends the final tag list as form fields; the server re-parses and validates, so the client is never trusted.
@@ -615,7 +658,7 @@ The full DDL (types, constraints, indexes, thread trigger, `public_posts` view) 
 - **Follows** carry a `status` (`pending` | `accepted`). A decline or a cancelled request deletes the row. **Friends** are never stored; they are the self-join of two `accepted` rows.
 - **Reposts**: a plain `(user_id, post_id)` row, no quote text. Reposts show up in feeds as "X reposted" and in the reposter's profile according to `reposts_visibility`. Only posts whose effective visibility is `public` can be reposted, because a repost would otherwise expose them outside the author's rules. If the original is later restricted, the repost disappears for viewers who can no longer see the original.
 - **Stories**: media-only (plus optional caption) posts that expire. `expires_at = created_at + 24h`; readers filter on `expires_at > now()`, and a worker purges expired rows and their media after a retention period. Stories go through the same media pipeline as posts, carry the same `deleted_at` view-delete marker, and `story_views` records who has seen each one. Each story has its own `visibility` (default `public`) that can only narrow `user_privacy.stories_visibility`.
-- **Mentions**: `@username` (same pattern as usernames, `[A-Za-z0-9_]{3,32}`) in a post or reply. On write the server extracts mentions from `body_md` (ignoring code spans and code blocks), resolves them to existing users, stores them in `post_mentions` (unique per post and user) and renders them as profile links before sanitizing. At most `MAX_MENTIONS_PER_POST` (default 10) count. A mention notifies the user only if they can view the post, have not blocked the author, and their `mention_policy` (`everyone | friends | nobody`, default `everyone`, in `user_settings`) allows the author; the link is rendered either way. Editing a post only notifies for newly added mentions. The composer autocompletes `@` (friends and followees first) through an endpoint that applies blocks and is rate limited, like the `:emoji:` autocomplete.
+- **Mentions**: `@username` (same pattern as usernames, `[A-Za-z0-9_]{3,32}`) in a post or reply. On write the server extracts mentions from `body`, resolves them to existing users, stores them in `post_mentions` (unique per post and user) and renders them as profile links before sanitizing. At most `MAX_MENTIONS_PER_POST` (default 10) count. A mention notifies the user only if they can view the post, have not blocked the author, and their `mention_policy` (`everyone | friends | nobody`, default `everyone`, in `user_settings`) allows the author; the link is rendered either way. Editing a post only notifies for newly added mentions. The composer autocompletes `@` (friends and followees first) through an endpoint that applies blocks and is rate limited, like the `:emoji:` autocomplete.
 - **Bans**: one `bans` table for all three kinds (§3.7) with `CHECK` that exactly one of `user_id` / `network` is set (`user_id` for account bans, `network` of type `cidr` for IP bans). Posts and stories hidden by an account ban carry `deleted_via_ban_id`, so lifting the ban restores exactly those rows.
 - **Notifications**: one row per recipient and event, with `kind`, optional `actor_id` / `post_id`, a `data` JSON for display text, `read_at`, and a `group_key` + `count` for grouping. A partial unique index on `(recipient_id, group_key) WHERE read_at IS NULL AND group_key IS NOT NULL` makes the grouping an upsert. A partial index on `(recipient_id) WHERE read_at IS NULL` serves the unread counter. Chat is not stored here (§8.1). Site-wide updates live once in `announcements`.
 - **Blocks and mutes**: two small edge tables with composite primary keys and `CHECK (a <> b)`. Block is symmetric in effect but stored once, as `(blocker_id, blocked_id)`.
@@ -801,7 +844,8 @@ Hard IP bans (§3.7) sit in front of both layers: nginx refuses banned addresses
 |---|---|
 | Public (no login needed) | `/` (logged out: Discover), `/discover`, `/trending`, `/search?q=`, `/tag/:name`, `/p/:id` post + full thread, `/u/:username` profile (what the visibility levels allow) |
 | Auth | `/login`, `/register`, `/welcome/privacy` (presets + per-section visibility, shown right after registration) |
-| Posts | compose (markdown, media, stickers, poll, tags, `@mention` autocomplete, **visibility selector on thread starts**; replies inherit the root's visibility), repost, report |
+| Saved | `/saved` (private: "All" tab, collections and the default `*`) |
+| Posts | compose (plain text with inline marks, media, stickers, poll, tags, `@mention` autocomplete, **visibility selector on thread starts**; replies inherit the root's visibility), repost, report |
 | Stories | story tray, `/stories/:username`, create story (with visibility selector) |
 | Feeds | `/following` (logged-in home), `/friends` (mutual follows only), `/fyp` (later), `/discover`, `/trending` |
 | Notifications | topbar bell popup, `/notifications` |
@@ -836,7 +880,7 @@ Hard IP bans (§3.7) sit in front of both layers: nginx refuses banned addresses
 ## 11. Enterprise-grade checklist
 
 - **Auth**: argon2id, opaque session cookies (store only a hash), `HttpOnly; Secure; SameSite=Lax`, CSRF tokens on all forms, session rotation on login.
-- **Input**: markdown rendered with `pulldown-cmark` then sanitized with `ammonia`; strict CSP; parameterized queries only (sqlx).
+- **Input**: post text is plain text with simple inline marks (§4.2): HTML is escaped first, then marks, links and mentions are rendered and the result is sanitized with `ammonia`; strict CSP; parameterized queries only (sqlx).
 - **Uploads**: verify magic bytes (not the extension), re-encode images and strip EXIF, enforce the size/duration caps from `.env` (§13.2), random storage keys, never serve from a user-controlled path.
 - **Ops**: structured logs (`tracing`), `/healthz`, Prometheus metrics, Postgres backups (nightly `pg_dump` + WAL archiving), migrations via `sqlx migrate`.
 - **Visibility tests**: privacy is the easiest thing to leak by accident, so keep an automated test matrix of viewer type (owner, admin, friend, follower who is not a friend, other user, mod, anonymous, blocked) × level (public / friends / private) × account setting vs per-post setting, run against every endpoint that returns posts, likes, follows, reposts, stories or notifications.
@@ -855,8 +899,7 @@ Hard IP bans (§3.7) sit in front of both layers: nginx refuses banned addresses
 | File | What it does |
 |---|---|
 | `README.md` | This document: the spec for the whole platform (stack, data model, rules, roadmap). |
-| `TODO.md` | Your original raw brainstorm of features and tech stack that this README was built from. |
-| `yourspace-plan1.md` | An earlier, standalone planning document (product overview, architecture, roadmap). This README is the current spec; the old plan is background. |
+| `TODO.md` | The task checklist for building the project, with the target file layout. |
 | `LICENSE` | MIT license. |
 | `docker-compose.yml` | Starts the whole stack: `db` (Postgres), `redis`, `rabbitmq`, `ollama`, `app` (the web server, 2 replicas), `worker` and `nginx` (the only published port, 80). Wires them together with health checks, shared volumes (`pgdata`, `redisdata`, `rabbitmqdata`, `ollamadata`, `media`) and the environment variables the Rust binaries read. |
 | `env.example` | Template for `.env` (copy it): database and RabbitMQ credentials, `SESSION_SECRET`, which Ollama models to pull, and the log level. |
@@ -868,33 +911,42 @@ Hard IP bans (§3.7) sit in front of both layers: nginx refuses banned addresses
 | `nginx.conf` | Load balancer and front door: spreads traffic over the `app` replicas, rate limits (pages, media, login), proxies WebSockets, caches `/static/`, and serves protected media files after the app authorizes them (`X-Accel-Redirect`). |
 | `schema.sql` | The first version of the PostgreSQL schema. It will be regenerated from this spec once the spec is final. |
 
-**Files to be created** (see the layout below): `Cargo.toml` and `crates/` (the Rust code), `templates/` (HTML templates), `static/` (CSS, JS, built-in stickers).
+The layout below is the target. Moving to it is part of the foundations work in [`TODO.md`](TODO.md); until then the files are where the table above says.
 
 ### 12.2 Layout
+
+Each service has its own directory with a `Dockerfile`. Rust crates also have a `Cargo.toml`.
 
 ```
 .
 ├── README.md
 ├── TODO.md
-├── yourspace-plan1.md
 ├── LICENSE
+├── Cargo.toml              # workspace: core, web, worker
 ├── docker-compose.yml
-├── env.example
-├── Dockerfile.app          # targets: web, worker
-├── Dockerfile.postgres
-├── Dockerfile.nginx
-├── Dockerfile.ollama
-├── ollama-entrypoint.sh
-├── nginx.conf
-├── schema.sql              # initial schema → becomes migrations/0001_init.sql
-├── Cargo.toml              # workspace (to be created)
-├── crates/
-│   ├── web/                # axum server, templates
-│   ├── worker/             # RabbitMQ consumers
-│   └── core/               # models, db, shared logic
-├── templates/              # Askama templates
-└── static/                 # css, js, built-in stickers
+├── .env.example            # renamed from env.example
+├── core/                   # shared library
+│   ├── Cargo.toml
+│   ├── migrations/         # schema.sql becomes 0001_init.sql
+│   └── src/                # models, db, viewer, config, jobs
+├── web/                    # axum server
+│   ├── Cargo.toml
+│   ├── Dockerfile
+│   ├── src/
+│   ├── templates/          # Askama templates
+│   └── static/             # css, js, built-in stickers
+├── worker/                 # RabbitMQ consumers
+│   ├── Cargo.toml
+│   ├── Dockerfile
+│   └── src/
+├── nginx/                  # Dockerfile, nginx.conf
+├── postgres/               # Dockerfile
+├── redis/                  # Dockerfile
+├── rabbitmq/               # Dockerfile
+└── ollama/                 # Dockerfile, entrypoint.sh
 ```
+
+`web` and `worker` are built with the repository root as the Docker build context, so both can use `core`.
 
 ---
 
@@ -903,12 +955,12 @@ Hard IP bans (§3.7) sit in front of both layers: nginx refuses banned addresses
 ### 13.1 Running it
 
 ```bash
-cp .env.example .env        # set real secrets
+cp env.example .env         # set real secrets
 docker compose up --build   # nginx on http://localhost
 docker compose up -d --scale app=4 && docker compose restart nginx   # more replicas
 ```
 
-The `app`/`worker` images won't build until the Cargo workspace (`web` and `worker` binaries) and a `static/` directory exist. Postgres, Redis, RabbitMQ, Ollama and nginx can be brought up on their own: `docker compose up db redis rabbitmq ollama`.
+The `app`/`worker` images won't build until the Cargo workspace (`core`, `web` and `worker`) and `web/static/` exist, and `docker-compose.yml` points at the new Dockerfiles. Postgres, Redis, RabbitMQ, Ollama and nginx can be brought up on their own: `docker compose up db redis rabbitmq ollama`.
 
 ### 13.2 Global limits (`.env`)
 
@@ -945,7 +997,7 @@ Related tunables that are configuration rather than on/off flags: `OLLAMA_MODERA
 
 **Safety:** any flag that weakens moderation or security (`FEATURE_AI_MODERATION`, `FEATURE_AI_VIDEO_ANALYSIS`, `COOKIE_SECURE`) logs a warning at startup and shows a banner in the admin panel. Optionally the app can refuse to start with them off when `APP_ENV=production`, unless `ALLOW_UNSAFE_FLAGS=true` is also set.
 
-> `.env.example` and `docker-compose.yml` do not contain these variables yet.
+> `env.example` and `docker-compose.yml` do not contain these variables yet.
 
 ---
 
