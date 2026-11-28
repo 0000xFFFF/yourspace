@@ -15,7 +15,8 @@ A self-hosted social platform written in Rust. Server-rendered HTML, threaded po
 | Cache | **Both, layered**: `moka` (in-process L1) + **Redis** (shared L2) | L1 is nanoseconds but per-replica. L2 is shared across replicas and also holds rate-limit state and pub/sub. See §6. |
 | Load balancer | **nginx** (don't write your own) | Battle-tested, handles WebSocket upgrade, rate limiting, caching and `X-Accel-Redirect` file serving. |
 | Frontend | **Server-rendered HTML (Askama templates) + HTMX** + small vanilla JS | Matches your "render and send" goal. JS only for emoji autocomplete, tag chips, WebSocket glue. |
-| Media storage | **Shared Docker volume**, served by nginx | Simple. Switch to MinIO/S3 when you outgrow a single host. |
+| Media storage | **Shared Docker volume**, served by nginx; files named by SHA-256 and never deleted automatically | Simple, deduplicated and recoverable. Switch to MinIO/S3 when you outgrow a single host. |
+| Edit history | **Revision tables** for posts and profiles, visible to the owner and admins | Nothing is lost on edit, and normal queries never touch the history (§3.9). |
 | Media/AI | **Ollama**: vision model for captions + text embedding model for search | Plus a dedicated NSFW classifier for the actual hide/show decision (see §7). |
 | Anonymous browsing | **Allowed**, read-only, public content only | Logged-out visitors see what the visibility rules allow (§3.3). Responses for visitors without a session cookie can be cached by nginx (§6). |
 | Privacy model | **Three levels (`public`, `friends`, `private`) per account section and per post** | No public/private account switch. The account setting is the ceiling and an individual post can only narrow it, so `private` posts setting + `public` post = private. Replies inherit the visibility of their thread's root post (§3.2). |
@@ -82,7 +83,7 @@ Suggested crates: `axum`, `tokio`, `tower-http`, `sqlx` (Postgres, compile-time 
 | Send site announcements and system notices | ❌ | ❌ | ✅ |
 | Ban accounts and IPs (account ban, soft IP ban, hard IP ban, §3.7) | ❌ | ❌ | ✅ |
 
-**View-delete** = `posts.deleted_at` is set. Normal queries use the `public_posts` view (`deleted_at IS NULL`); mods and admins query `posts` directly. **Hard delete** removes the row; `ON DELETE CASCADE` cleans up replies, likes, tags, media links. Every mod/admin action writes to `audit_log`.
+**View-delete** = `posts.deleted_at` is set. Normal queries use the `public_posts` view (`deleted_at IS NULL`); mods and admins query `posts` directly. A user deleting their own post or story is also a view-delete (`deleted_by` = the author), so an admin can restore it. **Hard delete** removes the row; `ON DELETE CASCADE` cleans up replies, likes, tags, revisions and media links, but never the media itself (§7.1). Every mod/admin action writes to `audit_log`.
 
 Mods are ordinary users when it comes to **restricted** content (the "friends / private" row above). They can still act on a specific post that reaches them through the report queue or an AI flag, but only that post.
 
@@ -240,7 +241,7 @@ stateDiagram-v2
 
 1. **Validation before registering.** The form checks the address on the frontend (`type="email"` plus a simple pattern, for instant feedback) and the backend checks it again and is authoritative: trim, maximum 254 characters, parse with a strict address parser (e.g. the `lettre` or `email_address` crate), lowercase the domain, and reject duplicates (`users.email` is a unique `citext`). A syntactically valid address can still be wrong, so only the confirmation email proves it.
 2. **Registration** creates the account with `email_confirmed = false` and signs the user in, but an unconfirmed account is treated **exactly like an anonymous visitor**: read-only, no posting, likes, follows, chat or notifications, and every other page redirects to `/confirm-email`. It has no public profile and does not appear in search.
-3. **The email** is queued on RabbitMQ and sent by the worker over SMTP. It contains a link `PUBLIC_BASE_URL/confirm-email?token=<hex>`. The token is at least 32 random bytes from the OS random generator, hex-encoded (64+ characters). Only its SHA-256 hash is stored (`email_confirmations`). Tokens have **no expiration**, are single-use, and only work while the account's email is still the address the link was sent to.
+3. **The email** is queued on RabbitMQ and sent by the worker over SMTP. It contains a link `PUBLIC_BASE_URL/confirm-email?token=<hex>`. The token is at least 32 random bytes from the OS random generator, hex-encoded (64+ characters). Only its SHA-256 hash is stored (`email_confirmations`). Tokens have **no expiration** and are single-use. A sign-up token only works while the account's email is still the address the link was sent to (email changes are covered in §3.9).
 4. **The `/confirm-email` page** shows the address and a **Resend confirmation email** button (each resend creates a new token; older ones stay valid because there is no expiry; a cooldown of `EMAIL_RESEND_COOLDOWN_SECS` and the auth rate limit prevent abuse). It also has a **Wrong address? Change email** form (my addition) which validates the new address, replaces it, invalidates links sent to the old one and sends a new email; without it a typo would lock a user out for good.
 5. **The page waits for the server.** It listens for an `email.confirmed` event (pushed through Redis pub/sub to the user's `/ws` connection) and falls back to polling `GET /confirm-email/status` every 3 seconds.
 6. **When the user clicks the link** (in any browser or on any device) the server sets `email_confirmed = true`, marks the token used and publishes the event. The waiting page then redirects to `/welcome/privacy`, the welcome guide where the user picks the public / friends / private options (§3.2). If the link was opened somewhere else, that page just says "Email confirmed".
@@ -259,13 +260,31 @@ stateDiagram-v2
 
 - In `/settings/account` → **Delete account permanently**: the user re-enters the password and types their username. The dialog lists the consequences and links to **Download my data** first.
 - This sets `delete_requested_at`. During the grace period (`ACCOUNT_DELETION_GRACE_DAYS`, default 30) the account behaves exactly like a disabled one and the email address stays reserved. Logging in shows "This account is scheduled for deletion on <date>" with **Cancel deletion** (restores the account) and **Log out**.
-- When the grace period is over, a worker job **purges** the account: it collects the account's media file keys, deletes the `users` row in one transaction, deletes the files, recomputes the denormalized counters it affected, and writes an `audit_log` entry that contains no personal data.
-- `ON DELETE CASCADE` removes the account's posts (and therefore every reply under them, **including replies written by other people**), its replies elsewhere, stories, reposts, likes, follows, blocks and mutes, sessions, settings, notifications, saved collections, and the messages it sent. The username and email become free again. Backups keep the data until they rotate out, which the privacy policy should state.
+- When the grace period is over, a worker job **purges** the account: it deletes the `users` row in one transaction, recomputes the denormalized counters it affected, and writes an `audit_log` entry that contains no personal data. **Uploaded media is kept** (§7.1): `media_uploads` rows lose their `user_id` and original filename, and the files stay on disk.
+- `ON DELETE CASCADE` removes the account's posts (and therefore every reply under them, **including replies written by other people**), its replies elsewhere, stories, reposts, likes, follows, blocks and mutes, sessions, settings, notifications, saved collections, post and profile revisions, and the messages it sent. The username and email become free again. Backups keep the data until they rotate out. The privacy policy should state this and that uploaded files are retained.
 
 **Data export**
 
-- In `/settings/account` → **Download my data** (password required). A worker builds a ZIP with JSON files for the profile, settings, posts, replies, likes, reposts, saved posts and collections, follows, blocks and mutes, stories and the messages the user sent, plus a `media/` folder with their uploaded files.
+- In `/settings/account` → **Download my data** (password required). A worker builds a ZIP with JSON files for the profile, settings, posts, replies, likes, reposts, saved posts and collections, follows, blocks and mutes, stories, post and profile revisions (including old usernames and email addresses) and the messages the user sent, plus a `media/` folder with their uploaded files, including those used only in old revisions.
 - When it is ready the user gets a `data_export_ready` system notification with a download link. The file is stored under `MEDIA_DIR/exports/`, served only to its owner (through `X-Accel-Redirect`) and deleted after `DATA_EXPORT_TTL_DAYS` (default 7). One export per 24 hours, one at a time, tracked in `data_exports`.
+
+---
+
+### 3.9 Edit history
+
+Editing a post or profile keeps the old version. The current version stays in `posts` / `users`; the previous one is copied into a revision table.
+
+| | Post revisions | Profile revisions |
+|---|---|---|
+| Covers | Text, tags, images and videos, stickers (posts and replies) | Username, display name, email, bio, avatar |
+| Tables | `post_revisions`, `post_revision_media`, `post_revision_stickers` | `profile_revisions` |
+| Who can see it | The owner and admins (not mods) | The owner and admins (not mods) |
+
+- **Writing:** in one transaction, lock the row, stop if nothing changed, insert the old version, then update. This applies to admin edits too, with `edited_by` set to the admin (who also writes to `audit_log`).
+- Revisions are never edited. They are removed only by `ON DELETE CASCADE` on a hard delete or account purge.
+- Media used by a revision is served only to people who may see that revision (§7.1).
+- **Changing username:** old usernames stay reserved for their account, so nobody else can take them. `/u/<old name>` redirects to the current profile, which keeps old mention links working. A redirect follows the same visibility, block and ban rules as the profile.
+- **Changing email:** requires the password. The new address replaces the old one only after its confirmation link is clicked (`email_confirmations.purpose = 'change'`); a newer request invalidates older links. The old address gets a security notice.
 
 ---
 
@@ -277,7 +296,15 @@ stateDiagram-v2
 erDiagram
     USERS ||--|| USER_SETTINGS : has
     USERS ||--o{ SESSIONS : has
-    USERS ||--o{ MEDIA : uploads
+    USERS |o--o{ MEDIA_UPLOADS : uploads
+    MEDIA ||--o{ MEDIA_UPLOADS : "uploaded as"
+    USERS ||--o{ PROFILE_REVISIONS : "history of"
+    MEDIA |o--o{ PROFILE_REVISIONS : "old avatar"
+    POSTS ||--o{ POST_REVISIONS : "history of"
+    POST_REVISIONS ||--o{ POST_REVISION_MEDIA : has
+    MEDIA ||--o{ POST_REVISION_MEDIA : "used in"
+    POST_REVISIONS ||--o{ POST_REVISION_STICKERS : has
+    STICKERS ||--o{ POST_REVISION_STICKERS : "used in"
     USERS ||--o{ POSTS : writes
     USERS ||--o{ STICKERS : creates
     USERS ||--o{ LIKES : gives
@@ -386,16 +413,15 @@ erDiagram
     }
     MEDIA {
         bigint id PK
-        bigint owner_id FK
         media_kind kind "image | video"
         text mime
-        text storage_key UK
+        text storage_key UK "filename, from the sha256"
         text thumbnail_key
         bigint size_bytes
         int width
         int height
         int duration_ms
-        bytea sha256
+        bytea sha256 "of the stored file, indexed"
         sensitivity_state sensitivity "pending | safe | sensitive | blocked"
         jsonb moderation_labels
         text moderation_model
@@ -403,6 +429,10 @@ erDiagram
         tsvector description_tsv
         vector description_embedding
         timestamptz processed_at
+        timestamptz created_at
+        timestamptz removed_at "file removed by an admin"
+        bigint removed_by FK
+        text remove_reason
     }
     POSTS {
         bigint id PK
@@ -430,8 +460,45 @@ erDiagram
     }
     POST_MEDIA {
         bigint post_id PK, FK
-        bigint media_id PK, FK
-        smallint position
+        smallint position PK "display order"
+        bigint media_id FK
+    }
+    MEDIA_UPLOADS {
+        bigint id PK
+        bigint media_id FK
+        bigint user_id FK "NULL after account purge"
+        bytea source_sha256 "of the bytes as uploaded, indexed"
+        text original_filename
+        timestamptz created_at
+    }
+    POST_REVISIONS {
+        bigint id PK
+        bigint post_id FK
+        text body "before the edit"
+        text_array tags
+        bigint edited_by FK
+        timestamptz replaced_at
+    }
+    POST_REVISION_MEDIA {
+        bigint revision_id PK, FK
+        smallint position PK
+        bigint media_id FK
+    }
+    POST_REVISION_STICKERS {
+        bigint revision_id PK, FK
+        smallint position PK
+        bigint sticker_id FK
+    }
+    PROFILE_REVISIONS {
+        bigint id PK
+        bigint user_id FK
+        citext username "before the edit, indexed"
+        text display_name
+        citext email
+        text bio
+        bigint avatar_media_id FK
+        bigint edited_by FK
+        timestamptz replaced_at
     }
     STICKERS {
         bigint id PK
@@ -597,6 +664,7 @@ erDiagram
         bytea token_hash PK "sha256 of the token"
         bigint user_id FK
         citext email "address the link was sent to"
+        email_purpose purpose "signup | change"
         timestamptz created_at
         timestamptz used_at
         timestamptz invalidated_at "set when the email changes"
@@ -636,9 +704,13 @@ erDiagram
     }
 ```
 
-The full DDL (types, constraints, indexes, thread trigger, `public_posts` view) is in [`schema.sql`](schema.sql). **Note:** `schema.sql` still describes the first version of the model. The tables and columns added in this revision (`user_privacy`, `reposts`, `stories`, `story_views`, `blocks`, `mutes`, `reports`, `notifications`, `notification_settings`, `announcements`, the `visibility_level` and `follow_status` enums, `follows.status`, `posts.visibility` and `stories.visibility`, `posts.deleted_via_ban_id` and `stories.deleted_via_ban_id`, `post_mentions`, `bans` (with a `ban_kind` enum), `users.is_banned` (replacing `is_suspended`), the `posts` moderation fields, `user_settings.hide_typing_indicator`, `user_settings.mention_policy`, `email_confirmations`, `data_exports` (with an `export_status` enum), `saved_collections`, `saved_posts`, `users.email_confirmed`, `users.disabled_at` and `users.delete_requested_at`) have to be added to it. Its `posts.body_md` becomes `posts.body`.
+The full DDL (types, constraints, indexes, thread trigger, `public_posts` view) is in [`schema.sql`](schema.sql). **Note:** `schema.sql` still describes the first version of the model. The tables and columns added in this revision (`user_privacy`, `reposts`, `stories`, `story_views`, `blocks`, `mutes`, `reports`, `notifications`, `notification_settings`, `announcements`, the `visibility_level` and `follow_status` enums, `follows.status`, `posts.visibility` and `stories.visibility`, `posts.deleted_via_ban_id` and `stories.deleted_via_ban_id`, `post_mentions`, `bans` (with a `ban_kind` enum), `users.is_banned` (replacing `is_suspended`), the `posts` moderation fields, `user_settings.hide_typing_indicator`, `user_settings.mention_policy`, `email_confirmations`, `data_exports` (with an `export_status` enum), `saved_collections`, `saved_posts`, `media_uploads`, `post_revisions`, `post_revision_media`, `post_revision_stickers`, `profile_revisions`, `email_confirmations.purpose`, the `media` removal columns, dropping `media.owner_id`, the new `post_media` key, `users.email_confirmed`, `users.disabled_at` and `users.delete_requested_at`) have to be added to it. Its `posts.body_md` becomes `posts.body`.
 
 ### 4.2 Modeling notes
+
+- **Multiple attachments**: a post holds up to `MAX_MEDIA_PER_POST` (default 10) images and videos in any mix, ordered by `post_media.position`. The key is `(post_id, position)`, so the same file may appear twice. Each file is uploaded separately and then attached by ID; the server only accepts media the author has a `media_uploads` row for.
+- **Media and uploads**: `media` is the stored file and its processing results; `media_uploads` records who uploaded it, when and under which name. Foreign keys to `media` use `ON DELETE RESTRICT`.
+- **Revisions**: full copies, not diffs (§3.9). `edited_by` is `ON DELETE SET NULL`.
 
 - **Post text**: plain text with simple inline marks (`*bold*`, `_italic_` and similar), not Markdown. The source is stored in `posts.body` and the sanitized render in `posts.body_html`. Announcements use the same format.
 - **Saved posts**: private to their owner. A `saved_posts` row is unique per user and post, so a saved post sits in one collection. `collection_id IS NULL` means the default collection `*`; deleting a collection moves its posts there (`ON DELETE SET NULL`). Saved posts go through the visibility predicate when listed.
@@ -657,7 +729,7 @@ The full DDL (types, constraints, indexes, thread trigger, `public_posts` view) 
 - **Per-post visibility**: `posts.visibility` (default `public`) holds the author's choice for a **thread-start** post and is `NULL` on replies (a `CHECK` enforces that `visibility` is set exactly when `parent_id IS NULL`). The effective level of a thread-start post is `stricter(user_privacy.posts_visibility of its author, posts.visibility)`. A reply uses its root's effective level (a join through `root_id`), so it can't be changed per reply and follows the root automatically. Both are computed at read time, so an account-setting or root change needs no row rewrites. Queries for anonymous visitors, discover and trending filter on `visibility = 'public'` joined to the cached account level; if that join ever becomes a bottleneck, denormalize an `effective_visibility` column and recompute it in a background job when the account setting changes.
 - **Follows** carry a `status` (`pending` | `accepted`). A decline or a cancelled request deletes the row. **Friends** are never stored; they are the self-join of two `accepted` rows.
 - **Reposts**: a plain `(user_id, post_id)` row, no quote text. Reposts show up in feeds as "X reposted" and in the reposter's profile according to `reposts_visibility`. Only posts whose effective visibility is `public` can be reposted, because a repost would otherwise expose them outside the author's rules. If the original is later restricted, the repost disappears for viewers who can no longer see the original.
-- **Stories**: media-only (plus optional caption) posts that expire. `expires_at = created_at + 24h`; readers filter on `expires_at > now()`, and a worker purges expired rows and their media after a retention period. Stories go through the same media pipeline as posts, carry the same `deleted_at` view-delete marker, and `story_views` records who has seen each one. Each story has its own `visibility` (default `public`) that can only narrow `user_privacy.stories_visibility`.
+- **Stories**: media-only (plus optional caption) posts that expire. `expires_at = created_at + 24h`; readers filter on `expires_at > now()`, and expired stories are hidden but kept, along with their media. Stories go through the same media pipeline as posts, carry the same `deleted_at` view-delete marker, and `story_views` records who has seen each one. Each story has its own `visibility` (default `public`) that can only narrow `user_privacy.stories_visibility`.
 - **Mentions**: `@username` (same pattern as usernames, `[A-Za-z0-9_]{3,32}`) in a post or reply. On write the server extracts mentions from `body`, resolves them to existing users, stores them in `post_mentions` (unique per post and user) and renders them as profile links before sanitizing. At most `MAX_MENTIONS_PER_POST` (default 10) count. A mention notifies the user only if they can view the post, have not blocked the author, and their `mention_policy` (`everyone | friends | nobody`, default `everyone`, in `user_settings`) allows the author; the link is rendered either way. Editing a post only notifies for newly added mentions. The composer autocompletes `@` (friends and followees first) through an endpoint that applies blocks and is rate limited, like the `:emoji:` autocomplete.
 - **Bans**: one `bans` table for all three kinds (§3.7) with `CHECK` that exactly one of `user_id` / `network` is set (`user_id` for account bans, `network` of type `cidr` for IP bans). Posts and stories hidden by an account ban carry `deleted_via_ban_id`, so lifting the ban restores exactly those rows.
 - **Notifications**: one row per recipient and event, with `kind`, optional `actor_id` / `post_id`, a `data` JSON for display text, `read_at`, and a `group_key` + `count` for grouping. A partial unique index on `(recipient_id, group_key) WHERE read_at IS NULL AND group_key IS NOT NULL` makes the grouping an upsert. A partial index on `(recipient_id) WHERE read_at IS NULL` serves the unread counter. Chat is not stored here (§8.1). Site-wide updates live once in `announcements`.
@@ -728,8 +800,8 @@ sequenceDiagram
     participant D as Postgres
 
     U->>A: POST /upload (image/video)
-    A->>A: validate magic bytes, size, strip EXIF
-    A->>D: INSERT media (sensitivity = pending)
+    A->>A: validate magic bytes and size, hash, check for duplicate, strip EXIF
+    A->>D: INSERT media (sensitivity = pending) and media_uploads
     A->>Q: publish media.process {media_id}
     A-->>U: post created, media shown as processing
     Q->>W: media.process
@@ -740,14 +812,38 @@ sequenceDiagram
     W->>D: UPDATE media (sensitivity, labels, description, embedding)
 ```
 
-- **Pending media is hidden from everyone but the owner** until classified. No window where unmoderated content is publicly visible.
-- **Hide-for-users-who-enabled-it**: if `user_settings.hide_sensitive` is true and `media.sensitivity = 'sensitive'`, the server renders a placeholder with a "show" button (HTMX swap) and **does not send the bytes**. `/media/:id` is the enforcement point: the app authorizes, then replies with `X-Accel-Redirect` so nginx streams the file.
+- The diagram shows a new file. A duplicate (§7.1) only adds a `media_uploads` row and queues no job.
+- **Pending media is hidden from everyone but its uploaders** until classified. No window where unmoderated content is publicly visible.
+- **Hide-for-users-who-enabled-it**: if `user_settings.hide_sensitive` is true and `media.sensitivity = 'sensitive'`, the server renders a placeholder with a "show" button (HTMX swap) and **does not send the bytes**. `/media/<filename>` is the enforcement point: the app authorizes, then replies with `X-Accel-Redirect` so nginx streams the file.
 - **Classifier choice**: a general vision LLM is a weak and slow NSFW detector. Use a dedicated lightweight NSFW image classifier (ONNX via the `ort` crate or a small sidecar) for the decision, and use the Ollama vision model for captions and as a second opinion on borderline scores. Check the current model options in the Ollama library when you pick; the compose file defaults to `moondream` + `nomic-embed-text` as a starting point.
 - **Videos**: classify N keyframes (e.g. 1 per 2 s, capped); sensitive if any frame crosses the threshold. Transcoding to H.264/MP4 on upload is a maybe (§15); for now videos are stored as uploaded.
 - **Upload limits** (global, set in `.env`, §13.2): videos up to **50 MB and 10 minutes**, images up to **50 MB**. The app rejects larger or longer files with an error message (duration is checked with `ffprobe` before accepting), and `client_max_body_size` in `nginx.conf` (currently `100m`) must match the larger size limit.
 - **Heavy steps are flag-gated** (§13.3): the AI moderation, video analysis, captioning and embedding steps can each be switched off. With moderation off, the worker marks content `safe` with `moderation_model = 'disabled'` so it can be re-checked later.
-- **Text and post-level flags**: the worker also runs the post text through an Ollama LLM check. The result is combined with the media verdicts into `posts.sensitivity` and stored with its raw labels, model name and timestamp (§4.2). Text-only posts are visible immediately and get their verdict within seconds; posts with media stay hidden from everyone but the owner until their media is classified.
+- **Text and post-level flags**: the worker also runs the post text through an Ollama LLM check. The result is combined with the media verdicts into `posts.sensitivity` and stored with its raw labels, model name and timestamp (§4.2). Text-only posts are visible immediately and get their verdict within seconds; posts with media stay hidden from everyone but the author until their media is classified.
 - **Flag handling**: `sensitive` posts are blurred for users with `hide_sensitive` on (and for anonymous visitors). `sensitive` and `blocked` posts are queued for mods, together with user reports. A mod resolving a report can view-delete the post, and both actions are written to `audit_log`.
+
+---
+
+### 7.1 Storage, duplicates and retention
+
+**File names and URLs.** A file is named after the SHA-256 of its stored bytes, `<sha256>.<ext>`, and downloaded from `/media/<sha256>.<ext>`. The extension comes from the detected type, never from the uploaded name.
+
+**Duplicates** (`MEDIA_DEDUP`, default `true`):
+
+1. Hash the upload while receiving it.
+2. Look the hash up in `media.sha256` (someone re-uploading a downloaded file) and in `media_uploads.source_sha256` (someone uploading the same original, which differs from the stored file after EXIF stripping).
+3. On a match, add a `media_uploads` row and reuse the media: nothing new is stored or processed, and it keeps its moderation verdict, caption and embedding.
+4. Otherwise store and process it as new. A transaction-level advisory lock on the hash stops two simultaneous uploads from creating two rows.
+
+The cost is small: one hash per upload and two indexed lookups, not a comparison against every post. Only byte-identical files match; a screenshot or re-compressed copy counts as new.
+
+With `MEDIA_DEDUP=false`, every upload gets its own `media` row and file, named `<sha256>-<media id>.<ext>` so names stay unique. Changing the flag affects new uploads only.
+
+**Access.** One file can be used in many places, so `/media/` serves it if the viewer uploaded it or can see **at least one** thing that uses it (post, revision, story, message, avatar, sticker). Otherwise it returns 404, so knowing a hash grants nothing.
+
+**Retention.** Media rows and files are never deleted automatically: not on edit, post or story deletion, story expiry, hard delete or account purge. An admin can recover an old image through revisions or `media_uploads`. (Generated data export ZIPs are not uploads and still expire.)
+
+**Manual removal** (admins only, e.g. illegal content or an erasure request): deletes the file and thumbnail, sets `removed_at`, `removed_by` and `remove_reason`, and writes to `audit_log`. Every place using it shows "media removed", and uploading the same bytes again is rejected. An orphan cleanup job is a maybe (§16).
 
 ---
 
@@ -844,15 +940,16 @@ Hard IP bans (§3.7) sit in front of both layers: nginx refuses banned addresses
 |---|---|
 | Public (no login needed) | `/` (logged out: Discover), `/discover`, `/trending`, `/search?q=`, `/tag/:name`, `/p/:id` post + full thread, `/u/:username` profile (what the visibility levels allow) |
 | Auth | `/login`, `/register`, `/welcome/privacy` (presets + per-section visibility, shown right after registration) |
+| History | `/p/:id/history` (post revisions), `/settings/history` (profile revisions); owner and admins |
 | Saved | `/saved` (private: "All" tab, collections and the default `*`) |
 | Posts | compose (plain text with inline marks, media, stickers, poll, tags, `@mention` autocomplete, **visibility selector on thread starts**; replies inherit the root's visibility), repost, report |
 | Stories | story tray, `/stories/:username`, create story (with visibility selector) |
 | Feeds | `/following` (logged-in home), `/friends` (mutual follows only), `/fyp` (later), `/discover`, `/trending` |
 | Notifications | topbar bell popup, `/notifications` |
-| Account | `/settings` (profile edit, hide sensitive, DM policy, mention policy, theme, hide typing indicator), `/settings/privacy` (section visibility levels, follow approval), `/settings/notifications`, `/follow-requests`, `/blocked` (blocks and mutes), `/stickers` (create/manage) |
+| Account | `/settings/account` (username, email, disable, delete, data export), `/settings` (profile edit, hide sensitive, DM policy, mention policy, theme, hide typing indicator), `/settings/privacy` (section visibility levels, follow approval), `/settings/notifications`, `/follow-requests`, `/blocked` (blocks and mutes), `/stickers` (create/manage) |
 | Chat | `/chat`, `/chat/:id`, `/ws` |
 | Mod | view-delete / restore on any post or story; report queue and AI-flagged posts |
-| Admin | `/admin` dashboard, `/admin/users/:id` (edit anything, role, ban, follow list), `/admin/bans` (create, list and lift account / soft IP / hard IP bans), `/admin/posts/:id` (extra info, hard delete), audit log, announcements |
+| Admin | `/admin` dashboard, `/admin/users/:id` (edit anything, role, ban, follow list), `/admin/bans` (create, list and lift account / soft IP / hard IP bans), `/admin/posts/:id` (extra info, hard delete), audit log, announcements, `/admin/media` (find uploads, remove files) |
 
 ### 10.2 Topbar
 
@@ -881,7 +978,7 @@ Hard IP bans (§3.7) sit in front of both layers: nginx refuses banned addresses
 
 - **Auth**: argon2id, opaque session cookies (store only a hash), `HttpOnly; Secure; SameSite=Lax`, CSRF tokens on all forms, session rotation on login.
 - **Input**: post text is plain text with simple inline marks (§4.2): HTML is escaped first, then marks, links and mentions are rendered and the result is sanitized with `ammonia`; strict CSP; parameterized queries only (sqlx).
-- **Uploads**: verify magic bytes (not the extension), re-encode images and strip EXIF, enforce the size/duration caps from `.env` (§13.2), random storage keys, never serve from a user-controlled path.
+- **Uploads**: verify magic bytes (not the extension), re-encode images and strip EXIF, enforce the size/duration caps from `.env` (§13.2), file names derived from the content hash (§7.1), never serve from a user-controlled path.
 - **Ops**: structured logs (`tracing`), `/healthz`, Prometheus metrics, Postgres backups (nightly `pg_dump` + WAL archiving), migrations via `sqlx migrate`.
 - **Visibility tests**: privacy is the easiest thing to leak by accident, so keep an automated test matrix of viewer type (owner, admin, friend, follower who is not a friend, other user, mod, anonymous, blocked) × level (public / friends / private) × account setting vs per-post setting, run against every endpoint that returns posts, likes, follows, reposts, stories or notifications.
 - **Bans**: the account-ban flag is checked on every authenticated request (cached `users.is_banned`), soft IP bans on `/login`, `/register` and `/password-reset`, and hard IP bans in nginx. All of them depend on seeing the real client IP, so test them behind whatever proxy or CDN production uses.
@@ -971,6 +1068,7 @@ All limits are global settings read from `.env` at startup (change the value and
 | `MAX_VIDEO_SIZE_MB` | `50` | Largest accepted video upload |
 | `MAX_VIDEO_DURATION_SECS` | `600` | Longest accepted video (10 minutes) |
 | `MAX_IMAGE_SIZE_MB` | `50` | Largest accepted image upload |
+| `MAX_MEDIA_PER_POST` | `10` | Most images and videos on one post |
 
 Size is enforced twice: by nginx (`client_max_body_size`, which must be at least the larger of the two size limits) and by the app, which gives the user a proper error message. Duration is checked in the app with `ffprobe` before the upload is accepted. Two consequences for the infrastructure: the `web` image needs `ffmpeg`/`ffprobe` added (today only the worker has it), and `nginx.conf` should be rendered from a template with the same value so the two can't drift apart (the nginx image supports `envsubst` templates).
 
@@ -991,6 +1089,7 @@ Heavy or risky parts of the site can be switched off with a flag, mainly for dev
 | `REGISTRATION_OPEN` | Whether `/register` accepts new accounts | Registration page shows "closed" |
 | `READ_ONLY_MODE` | Rejects every write (maintenance, migrations) | Site is browse-only |
 | `COOKIE_SECURE` | `Secure` attribute on the session cookie | Set `false` for plain-http local development only |
+| `MEDIA_DEDUP` | Reuses the stored file when identical content is uploaded again (§7.1) | Every upload is stored and processed separately |
 | `DEV_SEED_DATA` (default `false`) | Loads fake users and posts on startup | |
 
 Related tunables that are configuration rather than on/off flags: `OLLAMA_MODERATION_MODEL`, `OLLAMA_CAPTION_MODEL`, `OLLAMA_EMBED_MODEL`, `WORKER_CONCURRENCY`, `STORY_TTL_HOURS` (24), `NOTIFICATION_RETENTION_DAYS`, `MAX_MENTIONS_PER_POST` (10).
@@ -1006,10 +1105,10 @@ Related tunables that are configuration rather than on/off flags: `OLLAMA_MODERA
 | Phase | Scope |
 |---|---|
 | 0 Foundations | Cargo workspace, compose stack up, migrations, `/healthz`, CI, config loading for the `.env` limits and feature flags (§13) |
-| 1 Core | Register/login, email confirmation (SMTP, `/confirm-email`, unconfirmed accounts behave as anonymous), sessions, profiles, settings, `/welcome/privacy` welcome guide, anonymous browsing of public content, text posts with simple formatting, likes, basic follows |
+| 1 Core | Edit history for posts and profiles, username and email changes, register/login, email confirmation (SMTP, `/confirm-email`, unconfirmed accounts behave as anonymous), sessions, profiles, settings, `/welcome/privacy` welcome guide, anonymous browsing of public content, text posts with simple formatting, likes, basic follows |
 | 2 Visibility and social graph | `user_privacy` with per-section levels (public / friends / private), per-post visibility (thread starts; replies inherit it), follow approval (with the pending-requests dialog), friends + friends feed, block and mute, the central `Viewer` / `can_view` filter and its test matrix. Done early because every later query depends on it |
 | 3 Threads, tags and mentions | `parent_id` replies (visibility inherited from the root), thread view, tags with chip UI, `@mentions` (parsing, `post_mentions`, autocomplete), search by keyword |
-| 4 Media | Uploads (limits from `.env`), pipeline (thumbnail, NSFW, caption, embedding), hide-sensitive, semantic search |
+| 4 Media | Uploads (limits from `.env`), multiple attachments, hash file names, duplicate detection, admin media removal, pipeline (thumbnail, NSFW, caption, embedding), hide-sensitive, semantic search |
 | 5 Extras | Stickers, polls, emoji autocomplete, reposts, stories (with per-story visibility), saved posts and collections, discover feed, trending |
 | 6 Notifications and topbar | `notifications` (follow requests, replies, mentions, reposts, likes, poll results, system), per-kind notification settings, bell popup, announcements, topbar |
 | 7 Chat | WebSocket, persistence, Redis fan-out, read receipts, typing (with hide-typing setting), chat media, unread badge |
@@ -1036,6 +1135,8 @@ Reposts, stories, saved posts, anonymous browsing, follow approval, friends and 
 - **Post text** is plain text with simple inline marks (`*bold*`, `_italic_`, and similar), not Markdown (§4.2).
 - **Email** is required and must be confirmed with a long, non-expiring token before an account can do anything. Unconfirmed accounts behave like anonymous visitors (§3.8).
 - **Disable account** (hidden, reversible by logging in), **permanent deletion** (grace period, then a purge) and **data export** (§3.8).
+- **Edit history** for posts and profiles, visible to the owner and admins; usernames and emails can be changed (§3.9).
+- **Media** is named by its SHA-256, optionally deduplicated, never deleted automatically, and a post can hold several images and videos (§7.1).
 - **Saved posts** with private collections, and a default collection named `*` (§4.2).
 - **Hidden things are not special-cased for followers.** Followers who are not friends see only `public` content.
 - **Muted accounts' replies** stay visible in threads. Mute only affects feeds, discover, search and the story tray (§3.5).
@@ -1075,7 +1176,6 @@ Kept for later. None of this is in the data model above.
 **Email and accounts**
 
 - **Password reset by email**, reusing the mail and token machinery from §3.8. Unlike the confirmation link, reset tokens should expire quickly.
-- **Changing your email** later, which requires confirming the new address before it replaces the old one.
 - **Notification emails** and a daily digest, **two-factor login** (TOTP), and a "your sessions" page where users can see and revoke logins.
 - **Blocking disposable-email domains** at registration.
 
@@ -1089,11 +1189,11 @@ Kept for later. None of this is in the data model above.
 **Legal and housekeeping**
 
 - **Terms and policies.** Terms of Service, Privacy Policy, cookie notice and a minimum-age checkbox at registration. Store `terms_version` / `terms_accepted_at` per user so a "terms updated" notice (§8.2) can require re-acceptance. A copyright takedown process.
-- **Cleanup and quotas.** A job that deletes unreferenced media files, and a per-user storage cap.
+- **Cleanup and quotas.** An orphan job that deletes unreferenced media files, and a per-user storage cap.
 
 **Social features**
 
-- Pinning a post on your profile, following a tag, quote reposts, post edit history, drafts and scheduled posts, a "close friends" list as a fourth visibility level for posts and stories, a verified badge, a profile banner.
+- Pinning a post on your profile, following a tag, quote reposts, drafts and scheduled posts, a "close friends" list as a fourth visibility level for posts and stories, a verified badge, a profile banner.
 
 **Sharing and SEO**
 

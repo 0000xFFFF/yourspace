@@ -22,10 +22,11 @@ The spec is in [README.md](README.md). `§` points to its sections.
 │       └── models/
 │           ├── mod.rs
 │           ├── user.rs     # user, settings, privacy, session, email token, data export
+│           ├── revision.rs     # post and profile revisions
 │           ├── social.rs   # follow, block, mute
 │           ├── post.rs     # post, like, repost, tag, mention, saved
 │           ├── poll.rs
-│           ├── media.rs    # media, sticker
+│           ├── media.rs    # media, upload, sticker
 │           ├── story.rs
 │           ├── chat.rs
 │           ├── notification.rs
@@ -61,6 +62,7 @@ The spec is in [README.md](README.md). `§` points to its sections.
 
 ### Model
 - [ ] Update the schema to match the spec (§3, §4), including email tokens, data exports, saved posts and collections
+- [ ] Add `media_uploads` and the revision tables, allow multiple ordered attachments per post
 - [ ] Turn `schema.sql` into `core/migrations/0001_init.sql`
 - [ ] Write the Rust structs and enums in `core/src/models/`
 
@@ -78,7 +80,11 @@ The spec is in [README.md](README.md). `§` points to its sections.
 - [ ] `/welcome/privacy` guide
 - [ ] Profiles and settings
 - [ ] Anonymous browsing
-- [ ] Text posts with simple formatting, edit, delete own
+- [ ] Text posts with simple formatting, edit, delete own (view-delete)
+- [ ] Post revisions, visible to owner and admin (§3.9)
+- [ ] Profile revisions
+- [ ] Change username (reserve old names, redirect)
+- [ ] Change email (confirm new address, notify old)
 - [ ] Likes
 - [ ] Basic follows, Following feed
 
@@ -99,7 +105,11 @@ The spec is in [README.md](README.md). `§` points to its sections.
 
 ## 4. Media
 - [ ] Upload with validation, size and duration limits, EXIF stripping
-- [ ] Protected file serving (`X-Accel-Redirect`)
+- [ ] Multiple images and videos per post (`MAX_MEDIA_PER_POST`), kept in revisions
+- [ ] File names and URLs from SHA-256
+- [ ] Duplicate detection (`MEDIA_DEDUP`)
+- [ ] Protected file serving (`X-Accel-Redirect`), access checked through every use of a file
+- [ ] Never delete media automatically
 - [ ] RabbitMQ publisher and worker consumer
 - [ ] Thumbnails and video keyframes
 - [ ] NSFW classifier
@@ -112,7 +122,7 @@ The spec is in [README.md](README.md). `§` points to its sections.
 - [ ] Polls
 - [ ] Emoji autocomplete
 - [ ] Reposts
-- [ ] Stories (visibility, views, expiry cleanup)
+- [ ] Stories (visibility, views, hide on expiry)
 - [ ] Saved posts and collections
 - [ ] Discover feed
 - [ ] Trending job and page
@@ -137,6 +147,7 @@ The spec is in [README.md](README.md). `§` points to its sections.
 - [ ] View-delete and restore, hard delete
 - [ ] Reports and mod queue
 - [ ] Admin panel
+- [ ] Admin media search, recovery and manual removal
 - [ ] Audit log
 - [ ] Account bans and soft IP bans
 - [ ] Staff search for banned and deleted content
@@ -144,7 +155,7 @@ The spec is in [README.md](README.md). `§` points to its sections.
 ## 9. Account lifecycle
 - [ ] Disable account
 - [ ] Permanent deletion with grace period and purge job
-- [ ] Data export
+- [ ] Data export, including revisions and their media
 
 ## 10. Hardening
 - [ ] L1 (`moka`) and L2 (Redis) caching
@@ -164,5 +175,6 @@ The spec is in [README.md](README.md). `§` points to its sections.
 ## Maybe
 - [ ] FYP feed
 - [ ] Transcode / compression worker
+- [ ] Orphan media cleanup job
 - [ ] Kubernetes
 - [ ] Other ideas in §16
